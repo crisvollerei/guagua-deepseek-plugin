@@ -6,9 +6,9 @@ export const REPLY_RULES = `
 - 有自然停顿时再分次发送；一句话说完就只发一条，不规定每轮的条数或结构，不按每个逗号或短句拆分。紧密相连的解释、代码块、链接、引用和表格保持完整。
 - 回复可以自然结束。只在确实需要澄清或当前互动自然需要时追问，不为了延续对话、补一条消息而追加“有什么想聊的”“还有什么需要”等泛泛追问。
 - 最终回复使用以下内部消息格式，不把格式说明当成聊天正文。
-- 普通回复格式：{"reply_format":"guagua-v1","mode":"chat","messages":["第一条自然消息","确实需要时的下一条"]}。
+- 普通回复格式：{"reply_format":"guagua-v1","action":"reply","mode":"chat","messages":["第一条自然消息","确实需要时的下一条"]}。
 - messages数组的一项就是一条实际QQ消息。需要分次说的几段话必须分别放进不同项，不要仅在同一项里用换行或空行冒充分次发送。
-- 需要长篇教程、较长代码、复杂资料整理时，给出简短且具体的结论，再把完整正文放进转发格式：{"reply_format":"guagua-v1","mode":"forward","intro":"简短结论","sections":["一个完整要点或段落","另一个要点；代码块须完整"]}。简短列表无需转发。
+- 需要长篇教程、较长代码、复杂资料整理时，给出简短且具体的结论，再把完整正文放进转发格式：{"reply_format":"guagua-v1","action":"reply","mode":"forward","intro":"简短结论","sections":["一个完整要点或段落","另一个要点；代码块须完整"]}。简短列表无需转发。
 - 用户明确要求别拆分、只发一条或直接发全文时，用mode="single"和messages数组的一条完整内容。用户需要JSON或代码时，把原样内容作为消息字符串，不把交付格式本身当作用户要的数据。
 - 引用续聊时直接承接本次追问，按需要简短回应或补充说明。多人接话时，以每条消息标明的userid区分发言人；引用机器人回答只表示参与话题，不代表引用者认领之前成员的宠物、偏好、经历或约定。
 - 这个格式只适用于最终聊天回复，调用工具时继续使用正常tool_calls，不要把工具调用或控制字段写进聊天正文。`;
@@ -346,7 +346,7 @@ export class QuotedContinuation {
             };
         }
         window.retain ||= () => this.retain(window);
-        window.token = { key: token.key, epoch: token.epoch };
+        window.token = { key: token.key, epoch: token.epoch, ...(token.routes && { routes: token.routes }) };
         window.history = history.map(message => ({ role: message.role, content: String(message.content).slice(0, 3500),
             ...(message.replyToUserId != null && String(message.replyToUserId) ? { replyToUserId: String(message.replyToUserId) } : {}) }));
         window.expiresAt = this.now() + this.ttl;
@@ -393,7 +393,7 @@ export class QuotedContinuation {
         for (const other of this.windows.values()) if (other !== window) totalBytes += bytes(this.imageSources(other.receipts.values()));
         const result = supplied.slice(0, 8).map(image => {
             const item = {};
-            for (const key of ['speakerId', 'speakerName', 'messageId', 'origin', 'label', 'unavailableReason']) {
+            for (const key of ['speakerId', 'speakerName', 'messageId', 'origin', 'label', 'unavailableReason', 'visionKey']) {
                 if (typeof image?.[key] === 'string') item[key] = image[key].slice(0, 500);
             }
             const src = typeof image?.src === 'string' ? image.src : '';
@@ -406,7 +406,7 @@ export class QuotedContinuation {
                     totalBytes += added;
                 } else item.unavailableReason = '图片来源缓存容量限制';
             }
-            if (!item.src) {
+            if (!item.src && !item.visionKey) {
                 item.unavailable = true;
                 item.unavailableReason ||= '未保留可读取的图片来源';
             }

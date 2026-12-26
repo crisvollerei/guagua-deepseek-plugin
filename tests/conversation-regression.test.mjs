@@ -317,3 +317,54 @@ test('首条回执前到达的补充在窗口创建后补租约，长判断后�
     assert.ok(h.api.quoteContinuations.find(sessionKey(h.event()), h.sent.at(-1).receipt.message_id));
     assert.equal(window.pending, 0);
 });
+
+test('生成中同一人发笑脸保留原回答与原话，成功后仍可直接引用；此时的“嗯”也能正常接话', async t => {
+    const clock = new FakeClock(), began = deferred(), finish = deferred();
+    let firstSignal;
+    const h = quotedHarness(t, { listeningClock: clock, response: (_params, count, options) => {
+        if (count > 1) return message('继续说。');
+        firstSignal = options.signal; began.resolve(); return finish.promise;
+    }, judgment: replyAll });
+    const pending = h.instance.chat(h.event('#呱瓜 这两个配置差在哪'));
+    await began.promise;
+    const smile = h.event('😂');
+    await h.instance.accept(smile); await h.instance.accept(smile);
+    finish.resolve(message('第二个更省电。要继续吗？')); await pending;
+    await clock.advance(10000);
+    assert.equal(firstSignal.aborted, false);
+    assert.equal(h.calls.length, 1); assert.equal(h.judgments.length, 0);
+    assert.deepEqual(h.sent.map(item => textOf(item.payload)), ['第二个更省电。要继续吗？']);
+    const intakes = Object.values(h.api.memory.store.data.intakeLog).filter(entry => entry.text === '😂');
+    assert.equal(intakes.length, 1); assert.equal(intakes[0].state, 'empty');
+    await h.receive(h.follow('嗯'));
+    assert.equal(h.calls.length, 2); assert.equal(h.judgments.length, 0);
+});
+
+test('补充条件会中止未完成的聊天请求，合并原问题重新生成；接话判断被打断也释放原请求', async t => {
+    for (const phase of ['chat', 'judge']) {
+        const clock = new FakeClock(), began = deferred(); let signal;
+        const waitForAbort = options => {
+            signal = options.signal; began.resolve();
+            return new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(Error('请求已中止')), { once: true }));
+        };
+        const h = quotedHarness(t, { listeningClock: clock, response: (_params, n, options) =>
+            phase === 'chat' && n === 1 ? waitForAbort(options) : message('按最新条件回答。'),
+            judgment: (params, n, options) => phase === 'judge' && n === 1 ? waitForAbort(options) : replyAll(params) });
+        let pending;
+        if (phase === 'chat') pending = h.instance.chat(h.event('#呱瓜 两个配置怎么选'));
+        else {
+            await h.instance.chat(h.event('#呱瓜 起始问题'));
+            await h.instance.accept(h.event('两个配置怎么选'));
+            pending = clock.advance(2500);
+        }
+        await began.promise;
+        await h.instance.accept(h.event('主要看耗电'));
+        assert.equal(signal.aborted, true);
+        await pending;
+        await clock.advance(4000);
+        const judged = JSON.parse(h.judgments.at(-1).messages[1].content);
+        assert.match(judged.messages.map(m => m.text).join(' '), /两个配置怎么选.*主要看耗电/);
+        assert.equal(h.calls.length, 2); assert.doesNotMatch(JSON.stringify(h.sent), /请求发送失败/);
+        assert.match(textOf(h.sent.at(-1).payload), /最新条件/);
+    }
+});

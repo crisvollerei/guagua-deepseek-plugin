@@ -1,13 +1,24 @@
-// 明确入口后的限时接话。准入期限与已经接收的轮次分别管理。
+// 收集时间从消息到达算起，模型排队时间不再额外叠加到等待上。
+const SINGLE_PAUSE = 2500, BURST_PAUSE = 4000, OPEN_PAUSE = 7000, MAX_COLLECT = 10000;
+const unfinished = /^(?:等(?:我)?一下|稍等|等下|我还没说完)[。！!\s]*$|还没说完[。！!\s]*$|[，,、：:]$/u;
+const lightReaction = /^(?:哈哈+|嘻嘻+|[😄😁😆😂🤣😊]+)[!！~～。\s]*$/u;
+
+function cancelTurn(turn) {
+    if (!turn) return;
+    turn.cancelled = true;
+    turn.controller.abort();
+}
+
 export class ConversationListening {
-    constructor({ now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout, ttl = 60000,
+    constructor({ now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout, ttl = 60000, chatPrefix = '#呱瓜',
         current = () => true, judge, reply,
         capture = (state, message, options) => state.root.handler?.captureListening?.(state, message, options),
         remember = (state, messages, options) => state.root.handler?.rememberListening?.(state, messages, options),
         onError = () => {} } = {}) {
-        Object.assign(this, { now, setTimer, clearTimer, ttl, current, judge, reply, capture, remember, onError });
+        Object.assign(this, { now, setTimer, clearTimer, ttl, chatPrefix, current, judge, reply, capture, remember, onError });
         this.sessions = new Map();
         this.focus = new Map();
+        this.mutedUntil = new Map();
         this.counter = 0;
         this.turnCounter = 0;
         this.active = true;
@@ -37,7 +48,7 @@ export class ConversationListening {
         const ownSources = new Set();
         return (Array.isArray(images) ? images : []).slice(0, 8).map(image => {
             const item = {};
-            for (const key of ['speakerId', 'speakerName', 'messageId', 'origin', 'label', 'unavailableReason']) {
+            for (const key of ['speakerId', 'speakerName', 'messageId', 'origin', 'label', 'unavailableReason', 'visionKey']) {
                 if (typeof image?.[key] === 'string') item[key] = image[key].slice(0, 500);
             }
             const src = typeof image?.src === 'string' ? image.src : '';
@@ -49,7 +60,7 @@ export class ConversationListening {
                     ownSources.add(src); sources.add(src);
                 } else item.unavailableReason = '图片来源缓存容量限制';
             }
-            if (!item.src) {
+            if (!item.src && !item.visionKey) {
                 item.unavailable = true;
                 item.unavailableReason ||= '未保留可读取的图片来源';
             }
@@ -63,14 +74,15 @@ export class ConversationListening {
     }
 
     open(input) {
-        if (!this.active || (input.state && input.state.scope !== input.scope)) return null;
+        if (!this.active || this.isMuted(input.scope) || (input.state && input.state.scope !== input.scope)) return null;
         let state = input.state && this.valid(input.state) ? input.state : [...this.sessions.values()].find(item =>
             input.window && item.scope === input.scope && item.window === input.window && this.valid(item));
         if (!state && input.state && this.byUser(input.scope, input.userId)) return null;
         if (!state) {
             state = { id: `conversation-${++this.counter}`, startedAt: this.now(), scope: input.scope, token: input.token,
                 root: input, participants: new Set(), messages: [], recent: [], history: [], actions: [], seen: new Set(), remembered: new Set(), memorySources: new Map(),
-                seq: 0, version: 0, handledSeq: 0, evaluatedVersion: -1, busy: false, window: null, entry: input.entry || 'command' };
+                seq: 0, messageCount: 0, version: 0, handledSeq: 0, evaluatedSeq: 0, staleCount: 0, evaluatedVersion: -1, busy: false, window: null, entry: input.entry || 'command' };
+            state.topicId = input.window?.topicId || `${state.scope}:${state.id}:${state.startedAt}`;
             if (!this.current(state)) return null;
             this.sessions.set(state.id, state);
             if (this.sessions.size > 128) this.stop(this.sessions.values().next().value);
@@ -93,8 +105,10 @@ export class ConversationListening {
     // 实际回执可以在生成被新消息取消后提交，但不会重新加入已退出者或重开旧话题。
     recordReply(state, { window, history, userId, images = [] }) {
         if (!this.valid(state)) return null;
+        if (state.turn) state.turn.delivered = true;
         if (window) {
             state.window = window;
+            window.topicId = state.topicId;
             // 发送尚未回执时也可能已收到补充；窗口建立后补上这些消息的保护。
             for (const message of state.messages) {
                 if (!message.reference && !message.windowRelease) message.windowRelease = window.retain?.();
@@ -108,13 +122,16 @@ export class ConversationListening {
         return state;
     }
 
-    append(state, input) {
+    append(state, input, reactionOnly = false) {
         if (input.eventId) state.seen.add(String(input.eventId));
-        const message = { ...input, id: `${state.id}:m${++state.seq}`, seq: state.seq,
-            windowRelease: input.reference ? undefined : state.window?.retain?.() };
-        state.messages.push(message);
+        const message = { ...input, id: `${state.id}:m${++state.messageCount}`, arrivedAt: this.now() };
+        if (!reactionOnly) {
+            message.seq = ++state.seq;
+            message.windowRelease = input.reference ? undefined : state.window?.retain?.();
+            state.messages.push(message);
+            state.version++;
+        }
         state.recent = [...state.recent, message].slice(-12);
-        state.version++;
         // 先在本地保存已准入的原话；接话判断不再决定这些话有没有机会被整理。
         try { this.capture(state, message, { context: state.recent }); }
         catch (error) { this.onError(error); }
@@ -123,8 +140,8 @@ export class ConversationListening {
 
     beginTurn(state, input, { collected = false, through = state?.seq, participantIds = [input.userId] } = {}) {
         if (!this.valid(state)) return null;
-        if (state.turn) state.turn.cancelled = true;
-        const turn = { id: ++this.turnCounter, input, through, collected, cancelled: false, promoted: false,
+        cancelTurn(state.turn);
+        const turn = { id: ++this.turnCounter, input, through, collected, controller: new AbortController(), cancelled: false, promoted: false,
             participants: new Set(participantIds.map(String)) };
         state.turn = turn;
         this.clearTimer(state.idleTimer);
@@ -147,7 +164,7 @@ export class ConversationListening {
     }
 
     receive(input) {
-        if (!this.active) return null;
+        if (!this.active || this.isMuted(input.scope)) return null;
         let state = input.reference ? this.byWindow(input.scope, input.reference.window) : this.byUser(input.scope, input.userId);
         if (!state && !input.start) return null;
         if (!state) state = this.open(input);
@@ -164,7 +181,12 @@ export class ConversationListening {
         }
         if (state.turn && !state.turn.cancelled) {
             const turn = state.turn;
-            turn.cancelled = true;
+            if (!input.reference && !turn.delivered && turn.input.userId === input.userId &&
+                lightReaction.test(input.raw?.trim()) && !/表情|emoji|笑脸/iu.test(turn.input.raw)) {
+                this.append(state, input, true);
+                return state;
+            }
+            cancelTurn(turn);
             // 直接回答被打断时，原问题也进入重判，不能只剩下后来的补充。
             if (!turn.collected && !turn.promoted && state.participants.has(String(turn.input.userId))) {
                 this.append(state, turn.input);
@@ -172,9 +194,10 @@ export class ConversationListening {
             }
         }
         this.append(state, input);
+        state.judgment?.abort();
         this.clearTimer(state.idleTimer);
         state.idleTimer = null;
-        if (!state.timer && !state.busy) this.restart(state);
+        if (!state.busy) this.restart(state);
         return state;
     }
 
@@ -206,21 +229,17 @@ export class ConversationListening {
         this.clearTimer(state.timer);
         this.clearTimer(state.idleTimer);
         state.idleTimer = null;
-        state.stage = 0;
-        state.stageSeq = state.seq;
-        state.timer = this.timer(state, 8000, () => this.boundary(state));
-    }
-
-    boundary(state) {
-        state.timer = null;
-        if (!this.valid(state)) return;
-        if (state.seq > state.stageSeq && state.stage < 2) {
-            state.stage++;
-            state.stageSeq = state.seq;
-            state.timer = this.timer(state, state.stage === 1 ? 4000 : 2000, () => this.boundary(state));
-            return;
-        }
-        return this.evaluate(state);
+        const last = state.messages.at(-1);
+        if (!last) { this.park(state); return; }
+        const first = state.messages.find(message => message.seq > state.evaluatedSeq) || last;
+        let pause = first === last ? SINGLE_PAUSE : BURST_PAUSE;
+        if (last.raw?.trim().replace(/[。！!\s]+$/u, '') === this.chatPrefix || unfinished.test(last.raw?.trim())) pause = OPEN_PAUSE;
+        if (state.staleCount >= 2) pause = MAX_COLLECT;
+        const due = Math.min(last.arrivedAt + pause, first.arrivedAt + MAX_COLLECT);
+        state.timer = this.timer(state, Math.max(0, due - this.now()), () => {
+            state.timer = null;
+            return this.evaluate(state);
+        });
     }
 
     async evaluate(state) {
@@ -228,6 +247,7 @@ export class ConversationListening {
         const batch = state.messages.filter(message => message.seq > state.handledSeq && state.participants.has(String(message.userId)));
         if (!batch.length || state.version === state.evaluatedVersion) { this.park(state); return; }
         const through = state.seq, version = state.version;
+        state.evaluatedSeq = through;
         state.evaluatedVersion = version;
         state.busy = true;
         try {
@@ -241,11 +261,17 @@ export class ConversationListening {
                     sources.filter(source => !source.originIds || source.originIds.includes(message.id)));
                 if (state.version !== version) { this.restart(state); return; }
             }
-            const result = await this.judge(state, batch);
+            const judgment = new AbortController();
+            state.judgment = judgment;
+            let result;
+            try { result = await this.judge(state, batch, judgment.signal); }
+            catch (error) { if (!judgment.signal.aborted) throw error; }
+            finally { state.judgment = null; }
             if (!this.valid(state)) return;
-            if (!['wait', 'silent', 'reply', 'end'].includes(result?.action)) throw Error('接话判断结果无效');
             // 期限内补充仍可取消旧快照；期限后不再准入新消息，最后的快照必能收尾。
-            if (state.version !== version) { this.restart(state); return; }
+            if (state.version !== version) { state.staleCount++; this.restart(state); return; }
+            state.staleCount = 0;
+            if (!['wait', 'silent', 'reply', 'end'].includes(result?.action)) throw Error('接话判断结果无效');
             // 新补充可能使判断重跑，但已整理消息的回执关联仍属于本批原请求。
             result.memorySources = batch.flatMap(message => state.memorySources.get(message.id) || []);
             if (result.action === 'end') {
@@ -284,6 +310,7 @@ export class ConversationListening {
         const id = String(userId);
         if (!this.valid(state) || !state.participants.delete(id)) return;
         state.version++;
+        state.judgment?.abort();
         const key = this.focusKey(state.scope, id);
         if (this.focus.get(key) === state) this.focus.delete(key);
         for (const message of state.messages) if (String(message.userId) === id) {
@@ -292,7 +319,7 @@ export class ConversationListening {
         }
         state.messages = state.messages.filter(message => String(message.userId) !== id);
         if (state.turn?.participants.has(id)) {
-            state.turn.cancelled = true;
+            cancelTurn(state.turn);
             if (String(state.turn.input.userId) === id) this.release(state.turn.input);
         }
         if (!state.participants.size) { this.stop(state); return; }
@@ -304,7 +331,8 @@ export class ConversationListening {
 
     stop(state) {
         if (!state) return;
-        if (state.turn) state.turn.cancelled = true;
+        cancelTurn(state.turn);
+        state.judgment?.abort();
         this.release(state.root);
         this.release(state.turn?.input);
         for (const message of state.messages) this.release(message);
@@ -321,6 +349,20 @@ export class ConversationListening {
         for (const state of this.sessions.values()) if (state.scope === scope) this.stop(state);
     }
 
+    isMuted(scope) {
+        const until = this.mutedUntil.get(scope);
+        if (until === undefined) return false;
+        if (this.now() < until) return true;
+        this.mutedUntil.delete(scope);
+        return false;
+    }
+
+    mute(scope) {
+        for (const key of this.mutedUntil.keys()) this.isMuted(key);
+        this.mutedUntil.set(scope, this.now() + 60000);
+        this.invalidate(scope);
+    }
+
     stopForUser(scope, userId) {
         for (const state of this.sessions.values()) if (state.scope === scope && state.participants.has(String(userId))) this.leave(state, userId);
     }
@@ -329,5 +371,6 @@ export class ConversationListening {
         this.active = false;
         for (const state of this.sessions.values()) this.stop(state);
         this.focus.clear();
+        this.mutedUntil.clear();
     }
 }

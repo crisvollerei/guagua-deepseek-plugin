@@ -206,7 +206,7 @@ test('remember异步返回前有新补充，已选历史事实保留但不按旧
             return [];
         }, reply: async () => { replies++; } });
     const state = listener.receive({ scope: 'g', userId: 'A', eventId: '1', raw: '我养了只猫', start: true });
-    const pending = clock.advance(8000); await began.promise;
+    const pending = clock.advance(2500); await began.promise;
     listener.receive({ scope: 'g', userId: 'A', eventId: '2', raw: '它叫豆包' });
     finish.resolve(); await pending;
     assert.equal(state.handledSeq, 0);

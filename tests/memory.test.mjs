@@ -2381,7 +2381,7 @@ test('空呱瓜统一判断后按完整人设回答，不再有两秒固定问�
     await clock.advance(6000);
     assert.equal(h.judgments.length, 1); assert.equal(h.calls.length, 1);
     assert.equal(h.judgments[0].thinking.type, 'disabled');
-    assert.equal(h.judgments[0].max_tokens, 768);
+    assert.equal(h.judgments[0].max_tokens, 512);
     assert.equal(h.judgments[0].tools, undefined);
     assert.equal(h.sent[0].payload.join(''), '哎呀，我在这儿呢～');
     assert.match(h.calls[0].messages[0].content, /保持自然、友善、有辨识度的群聊语气/);
@@ -2434,7 +2434,7 @@ test('同批只回答最后一句时相关前文仍送入回答，不把前文�
     assert.deepEqual(extracted.map(item => item.text), ['为什么你这么麻烦', '你说话呀']);
 });
 
-test('限时收集仅含参与者，八四二秒后一次判断，不读取整个群历史', async t => {
+test('限时收集仅含参与者，连发合并后一次判断，不读取整个群历史', async t => {
     const clock = new FakeClock(), extracted = [];
     const h = quotedHarness(t, { listeningClock: clock, config: { 'deepseekJS:historyLength': '3' },
         judgment: params => {
@@ -2447,16 +2447,16 @@ test('限时收集仅含参与者，八四二秒后一次判断，不读取整�
     await h.instance.accept(h.event('我的猫叫豆包'));
     await h.instance.accept(h.event('笨瓜，这是其他人的普通群聊', { user_id: 44444 }));
     await h.dispatch(h.event('#更新面板'), [{ reg: /^#更新面板$/, run: async () => true }]);
-    await clock.advance(7000);
+    await clock.advance(3000);
     assert.equal(h.judgments.length, 0);
-    await clock.advance(1000);
+    await clock.advance(500);
     const second = h.event('我的猫还喜欢晒太阳');
     let historyReads = 0;
     second.bot.pickGroup = () => ({ getChatHistory: async () => { historyReads++; return [{ raw_message: '不应读取的群历史' }]; } });
     await h.instance.accept(second);
     await clock.advance(3000);
     await h.instance.accept(h.event('我的猫的问题补充完了'));
-    await clock.advance(2000);
+    await clock.advance(2500);
     assert.equal(h.judgments.length, 1); assert.equal(h.calls.length, 1);
     assert.equal(historyReads, 0);
     assert.doesNotMatch(JSON.stringify(h.judgments), /其他人的普通群聊|更新面板/);

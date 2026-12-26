@@ -32,7 +32,7 @@ function scenario(t, { duplicate = false, departed = false } = {}) {
 test('本轮点名群友时，匹配的旧待确认资料不被说话人的多条新近况挤掉', async t => {
     const chat = scenario(t);
     const records = await chat('小林的宠物是什么');
-    assert.equal(records.length, 12);
+    assert.equal(records.length, 1, '单独询问小林的宠物，无须附上其他成员的猫');
     assert.equal(records[0].subjectId, target);
     assert.equal(records[0].status, 'pending');
     assert.ok(!records.some(record => record.id === 'M000015'), '点名不应把该成员与问题无关的偏好一起提权');

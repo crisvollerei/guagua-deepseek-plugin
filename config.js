@@ -25,7 +25,7 @@ export const config = {
     // ！！！请替换为你自己的 API Key，切勿泄露！！！
     apiKey: process.env.DEEPSEEK_API_KEY || 'your_deepseek_api_key_here',
 
-    // 默认模型名与切换映射；实际可用模型、视觉和思考能力以所用端点为准。
+    // 默认对话模型。辅助判断、图片描述、原生联网和后台任务使用 models.flash。
     // 若使用第三方网关 / 中转端点，请改为该端点支持的模型名。
     defaultModel: 'deepseek-flash',
 
@@ -38,7 +38,7 @@ export const config = {
     // 思考模式附加参数（仅端点支持时生效）
     thinking: {
       enabled: false,        // 默认是否开启思考模式
-      reasoningEffort: 'high'
+      reasoningEffort: 'low'
     },
 
     // 通用采样参数
@@ -58,7 +58,7 @@ export const config = {
   webSearch: {
     provider: 'deepseek',   // 默认服务：deepseek 或 ollama
 
-    enabled: true,          // 是否向模型暴露网页工具（web_search / web_fetch）
+    enabled: true,          // 允许聊天联网、独立联网与后台任务使用网页工具
 
     // Ollama 服务凭据（provider 为 ollama 时必填）
     apiKey: process.env.OLLAMA_API_KEY || 'your_ollama_api_key_here',
@@ -70,7 +70,7 @@ export const config = {
   command: {
     chatPrefix: '#呱瓜',      // 对话触发前缀
     reset: '#结束对话',        // 重置对话上下文
-    adminPrefix: '#ds',       // 设置类指令前缀（仅 master 可用）
+    adminPrefix: '#ds',       // 管理和查询前缀，查记录按会话授权，其余仅 master 可用
 
     // 资料管理子命令关键字（跟在 chatPrefix 之后，如「#呱瓜资料查看 昵称」）
     profileKeyword: '资料',
@@ -113,8 +113,8 @@ export const config = {
   listening: {
     enabled: true,        // 仅在明确聊天或有效引用后接收参与者的短期后续消息
     ttlMs: 60 * 1000,     // 参与者后续消息的准入时长，不是全群监听开关
-    temperature: 0,       // 轻量判断只决定回复/等待/静默/结束，记忆独立批量整理
-    maxTokens: 768        // 判断JSON输出预算；等待阶段始终静默
+    temperature: 0,       // 判断接话、等待、结束或暂时静默，记忆独立整理
+    maxTokens: 512        // 判断 JSON 输出预算，等待阶段始终静默
   },
 
   /* ==================== GIF 动图识别 ==================== */
@@ -135,7 +135,7 @@ export const config = {
     seedConfigFile: true,   // 首次启动是否用下方 defaults 生成 memory-config.json
     defaults: {
       enabled: true,                   // 记忆功能总开关
-      extractionModel: '',             // 记忆提取所用模型；留空则跟随当前对话模型
+      extractionModel: '',             // 提取和摘要所用模型，留空使用 deepseek.models.flash
       extractionBatchSize: 12,         // 累计多少条消息触发一次批量提取
       extractionDelaySeconds: 30,      // 消息进入提取队列后的等待秒数（合并同一话题）
       eventRetentionDays: 14,          // 「近期事件」默认保留天数

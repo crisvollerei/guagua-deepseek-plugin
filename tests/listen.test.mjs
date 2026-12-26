@@ -38,20 +38,25 @@ test('空指令统一等待判断，没有两秒固定问候；判断后保留�
     assert.equal(h.listener.sessions.size, 0);
 });
 
-test('参与者续发按八四二秒最多延长两次，十四秒判断且原文都在', async () => {
+test('追问停顿 2.5 秒即判断，明确未说完等 7 秒，连续输入满 10 秒收束', async () => {
+    for (const [raw, delay] of [['那第二个呢', 2500], ['我还没说完', 7000]]) {
+        const h = setup();
+        h.begin({ raw });
+        await h.clock.advance(delay - 1);
+        assert.equal(h.calls.length, 0);
+        await h.clock.advance(1);
+        assert.deepEqual(h.calls[0].batch.map(m => m.raw), [raw]);
+    }
     const h = setup(), start = h.clock.now();
     h.begin();
-    await h.clock.advance(1000);
-    h.listener.receive(h.input({ raw: '先说一半' }));
-    await h.clock.advance(7000); assert.equal(h.calls.length, 0);
-    await h.clock.advance(3000);
-    h.listener.receive(h.input({ raw: '再补一段' }));
-    await h.clock.advance(1000); assert.equal(h.calls.length, 0);
-    await h.clock.advance(1000);
-    h.listener.receive(h.input({ raw: '最后一段' }));
-    await h.clock.advance(1000);
-    assert.equal(h.calls[0].at - start, 14000);
-    assert.deepEqual(h.calls[0].batch.map(message => message.raw), ['#呱瓜', '先说一半', '再补一段', '最后一段']);
+    for (const [delay, raw] of [[1000, '先说一半'], [3000, '再补一段'], [3000, '还有一句'], [2500, '最后一段']]) {
+        await h.clock.advance(delay);
+        h.listener.receive(h.input({ raw }));
+    }
+    await h.clock.advance(499); assert.equal(h.calls.length, 0);
+    await h.clock.advance(1);
+    assert.equal(h.calls[0].at - start, 10000);
+    assert.deepEqual(h.calls[0].batch.map(m => m.raw), ['#呱瓜', '先说一半', '再补一段', '还有一句', '最后一段']);
 });
 
 test('静默后仍可无关键词补充，先前消息保留给下一次判断参考', async () => {

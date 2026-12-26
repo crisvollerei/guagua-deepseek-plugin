@@ -40,3 +40,12 @@ backups/
 memory.json.*.tmp
 memory-config.json.tmp
 group-members.json.tmp
+
+# 任务内容、投递记录及临时写入
+guagua-tasks.jsonl
+guagua-tasks.jsonl.*
+member-profile.json.tmp
+member-profile.json.*.tmp
+group-members.json.*.tmp
+tests/reports/
+*.zip

@@ -3,6 +3,8 @@ const FETCH_URL = 'https://api.deepseek.com/v1/tools/fetch';
 const MAX_OUTPUT = 18000;
 const TURN_BUDGET = 32000;
 const MAX_REQUESTS = 6;
+const WEB_BUDGET_MS = 20000;
+const TASK_PAGE_LIMIT = 4200;
 const chars = value => Array.from(value);
 const clean = value => typeof value === 'string' ? value.replace(/\u0000/g, '').trim() : '';
 const clip = (value, limit) => chars(clean(value)).slice(0, limit).join('');
@@ -50,6 +52,8 @@ function httpFailure(error) {
         return failure('response_too_large', '网页响应超过 2 MiB，未读取正文', { retryable: false });
     }
     const status = Number(error.response?.status) || 0;
+    if (!status && ['ECONNABORTED', 'ETIMEDOUT'].includes(error.code))
+        return failure('timeout', '网页接口请求超时', { retryable: true });
     const known = {
         400: ['invalid_request', '搜索或抓取参数不合法'],
         401: ['unauthorized', '接口密钥缺失或无效'],
@@ -67,6 +71,7 @@ function httpFailure(error) {
 }
 
 export class WebService {
+    static taskRevision = 'tasks-3';
     constructor({ http, getDeepSeekKey, getOllamaKey, getProvider = () => 'deepseek',
         ollamaSearchUrl = 'https://ollama.com/api/web_search', ollamaFetchUrl = 'https://ollama.com/api/web_fetch',
         logger = console, now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
@@ -74,12 +79,12 @@ export class WebService {
         this.slots = new Map();
     }
 
-    createSession(question = '', { valid = () => true } = {}) {
-        return { question: clip(question, 128), requests: 0, usedChars: 0, provider: '', cache: new Map(), sources: new Map(), valid };
+    createSession(question = '', { valid = () => true, signal } = {}) {
+        return { question: clip(question, 128), requests: 0, usedChars: 0, provider: '', cache: new Map(), errors: new Map(), sources: new Map(), valid, signal };
     }
 
     current(session) {
-        try { return !session || typeof session.valid !== 'function' || session.valid(); }
+        try { return !session || (!session.signal?.aborted && (typeof session.valid !== 'function' || session.valid())); }
         catch { return false; }
     }
 
@@ -112,27 +117,52 @@ export class WebService {
     }
 
     async request(kind, body, provider, session) {
+        const exhausted = () => failure('web_time_limit', '本轮网页查询已到时间上限，请使用已有资料作答', { retryable: false });
+        session.deadline ??= this.now() + WEB_BUDGET_MS;
+        const remaining = session.deadline - this.now();
+        if (remaining <= 0) return exhausted();
+        const controller = new AbortController();
+        const signal = session.signal ? AbortSignal.any([controller.signal, session.signal]) : controller.signal;
+        const timer = setTimeout(() => controller.abort(), remaining);
+        timer.unref?.();
+        try {
+            const stopped = new Promise(resolve => signal.addEventListener('abort', () =>
+                resolve(controller.signal.aborted ? exhausted() : this.cancelled()), { once: true }));
+            const result = await Promise.race([stopped, this.requestWithRetry(kind, body, provider, { ...session, signal })]);
+            return this.now() >= session.deadline ? exhausted() : result;
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    async requestWithRetry(kind, body, provider, session) {
         if (!this.current(session)) return this.cancelled();
         const key = provider === 'deepseek' ? await this.getDeepSeekKey?.() : await this.getOllamaKey?.();
         if (!this.current(session)) return this.cancelled();
         if (!key || /^(?:sk-)?x+$/i.test(key)) return failure('missing_api_key', `${provider} 接口密钥未配置`);
         const url = provider === 'deepseek' ? (kind === 'search' ? SEARCH_URL : FETCH_URL) :
             (kind === 'search' ? this.ollamaSearchUrl : this.ollamaFetchUrl);
+        const research = session.background === true;
         for (let attempt = 0; attempt < 2; attempt++) {
             if (!this.current(session)) return this.cancelled();
             try {
+                const limit = !research ? 15000 : kind === 'fetch' ? (attempt ? 5500 : 8000) : (attempt ? 4000 : 6000);
                 const response = await this.slot(provider, kind, () => this.http.post(url, body, {
                     headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-                    timeout: 15000, maxContentLength: 2 * 1024 * 1024, maxBodyLength: 32 * 1024
-                }), () => this.current(session));
+                    signal: session.signal, timeout: Math.max(1, Math.min(limit, session.deadline - this.now())),
+                    maxContentLength: 2 * 1024 * 1024, maxBodyLength: 32 * 1024
+                }), () => this.current(session) && this.now() < session.deadline);
                 if (!this.current(session)) return this.cancelled();
                 return { ok: true, data: response.data };
             } catch (error) {
                 if (error?.code === 'WEB_CANCELLED' || !this.current(session)) return this.cancelled();
                 const result = httpFailure(error);
-                if (attempt === 0 && result.error.retryable) {
+                // 自主搜索有多个候选，慢页优先让执行器换源。用户点名的网页允许一次较短的重试。
+                const switchPage = research && kind === 'fetch' && result.error.code === 'timeout' && !session.supplied?.has(body.url);
+                if (attempt === 0 && result.error.retryable && !switchPage && session.deadline - this.now() > 500) {
                     const retryAfter = Number(error.response?.headers?.['retry-after']);
                     await this.sleep(Number.isFinite(retryAfter) ? Math.min(2000, Math.max(400, retryAfter * 1000)) : 400);
+                    if (session.stats) session.stats.retries++;
                     continue;
                 }
                 // 不将原始 Axios 错误/响应体交给模型或日志，其中可能包含请求头。
@@ -153,17 +183,24 @@ export class WebService {
             if (!url || seen.has(url)) continue;
             seen.add(url);
             if (output.results.length >= count) { output.truncated = true; break; }
-            const summary = clean(raw.summary) || clean(raw.snippet) || clean(raw.content);
+            const summary = clean(raw.summary) || clean(raw.snippet);
+            const body = clean(raw.content);
+            const blurb = summary || (session.indexedPages ? '' : body);
+            const limit = session.background ? 380 : 1600;
+            // 仅静态调研主动索取正文。摘要、短占位或与摘要相同的返回值不得算作已读。
+            const indexable = session.indexedPages && session.provider === 'deepseek' && body.length >= 80 &&
+                body !== summary && body !== clean(raw.snippet);
             const item = { source_id: this.sourceId(session, url), title: clip(raw.title, 240), url,
-                summary: clip(summary, 1600), summary_truncated: chars(summary).length > 1600,
-                // 搜索结果只交付摘要，不能把 API 未请求的正文视作已读取。
-                content_available: false,
+                summary: clip(blurb, limit), summary_truncated: chars(blurb).length > limit,
+                content_available: Boolean(indexable),
                 site_name: clip(raw.site_name, 120) || null,
                 published_at: typeof raw.date === 'string' && Number.isFinite(Date.parse(raw.date)) ? new Date(raw.date).toISOString() : null };
             if (typeof raw.rerank_score === 'number' && raw.rerank_score >= 0 && raw.rerank_score <= 3) item.rerank_score = raw.rerank_score;
             if (Number.isInteger(raw.authority) && raw.authority >= -1 && raw.authority <= 4) item.authority = raw.authority;
             output.results.push(item);
             if (json(output).length > budget) { output.results.pop(); output.truncated = true; break; }
+            // 本轮最多 6 次工具操作。未选正文不写磁盘、不进模型，选中后仍走单页和累计预算。
+            if (indexable) session.indexedPages.set(url, { title: item.title, content: clip(body, TASK_PAGE_LIMIT), indexed: true });
         }
         if (data.results.length && !output.results.length) return failure('no_usable_results', '搜索响应没有可用结果，或剩余上下文空间不足');
         return output;
@@ -176,10 +213,15 @@ export class WebService {
         const output = { ok: true, provider: session.provider, kind: 'fetch', source_id: this.sourceId(session, url), url,
             title: clip(data.title, 240), retrieved_at: new Date(this.now()).toISOString(), external_data: true,
             format: 'markdown', content: '', content_available: true, original_chars: full.length, truncated: false };
-        let length = Math.min(12000, full.length);
+        if (data.indexed && session.indexedPages?.get(url) === data) {
+            output.indexed = true;
+            output.format = 'text';
+        }
+        // 任务执行器每页最多保留 4200 字，抛弃的部分不占用其他网页的共享预算。
+        let length = Math.min(session.background ? TASK_PAGE_LIMIT : 12000, full.length);
         while (length > 0) {
             output.content = full.slice(0, length).join('');
-            output.truncated = length < full.length;
+            output.truncated = Boolean(output.indexed) || length < full.length;
             const over = json(output).length - budget;
             if (over <= 0) return output;
             length -= Math.max(1, over);
@@ -205,20 +247,33 @@ export class WebService {
             if (!url) return json(failure('invalid_url', '请提供不含用户名或密码、长度不超过 8192 的完整 HTTP/HTTPS URL'));
             body = { url };
         }
-        session.provider ||= await this.getProvider();
+        // 同轮并行读取必须沿用同一服务，避免两次异步读设置得到不同结果。
+        session.provider ||= await (session.selecting ??= Promise.resolve(this.getProvider()));
         if (!this.current(session)) return json(this.cancelled());
         if (!['deepseek', 'ollama'].includes(session.provider)) return json(failure('invalid_provider', '搜索服务配置须为 deepseek 或 ollama'));
         if (session.provider === 'ollama' && kind === 'search') body = { query: body.query, max_results: count };
+        if (session.provider === 'deepseek' && session.indexedPages && kind === 'search') body.need_content = true;
         const key = `${kind}:${json(body)}`;
         if (session.cache.has(key)) return json({ ok: true, kind, provider: session.provider, status: 'already_returned',
             source_ids: session.cache.get(key), message: '本轮已返回相同请求的资料，请使用已有工具结果，无需重复请求。' });
+        if (session.errors.has(key)) return session.errors.get(key);
         if (session.requests >= MAX_REQUESTS) return json(failure('request_limit', '本轮网页请求次数已用完，请根据已有结果回答'));
-        const budget = Math.min(MAX_OUTPUT, TURN_BUDGET - session.usedChars);
-        if (budget < 1500) return json(failure('context_budget_exhausted', '本轮网页资料已达到长度上限，请根据已有资料回答'));
+        // 为每个在途请求留出最小响应空间。真正分配正文时再扣除已经完成的并发请求。
+        const available = () => TURN_BUDGET - session.usedChars - (session.pending || 0) * 1500;
+        if (available() < 1500) return json(failure('context_budget_exhausted', '本轮网页资料已达到长度上限，请根据已有资料回答'));
         session.requests++;
-        const response = await this.request(kind, body, session.provider, session);
+        session.pending = (session.pending || 0) + 1;
+        let response;
+        const cached = kind === 'fetch' && !session.supplied?.has(body.url) && session.indexedPages?.get(body.url);
+        try { response = cached ? { ok: true, data: cached } : await this.request(kind, body, session.provider, session); }
+        finally { session.pending--; }
         if (!this.current(session)) return json(this.cancelled());
-        if (!response.ok) return json({ ...response, provider: session.provider, kind });
+        if (!response.ok) {
+            const result = json({ ...response, provider: session.provider, kind });
+            if (response.error.retryable === false && response.error.code !== 'cancelled') session.errors.set(key, result);
+            return result;
+        }
+        const budget = Math.min(MAX_OUTPUT, available());
         const output = kind === 'search' ? this.searchData(response.data, session, body.query, count, budget) : this.fetchData(response.data, session, body.url, budget);
         const result = json(output);
         if (output.ok) {

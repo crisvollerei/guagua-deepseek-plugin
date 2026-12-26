@@ -1,12 +1,14 @@
 {
   "name": "guagua-deepseek-plugin",
   "version": "1.0.0",
-  "description": "DeepSeek 聊天插件（trss-yunzai）：自然分段对话、限时接话、识图与人物记忆",
+  "description": "DeepSeek 群聊插件（trss-yunzai），支持限时接话、长期记忆、识图、联网调研、文件问答与定时任务",
   "main": "index.js",
   "type": "module",
   "scripts": {
     "test": "node --test",
-    "test:isolation": "node tests/group-isolation-probe.mjs"
+    "test:isolation": "node tests/group-isolation-probe.mjs",
+    "test:tasks": "node --test tests/task-endurance-probe.mjs",
+    "test:adapter": "node --test tests/task-adapter-probe.mjs"
   },
   "author": "crisvollerei",
   "license": "MIT",
@@ -16,9 +18,13 @@
   },
   "dependencies": {
     "openai": "^4.0.0",
-    "axios": "^1.6.0"
+    "axios": "^1.6.0",
+    "unpdf": "3.1.0",
+    "pdfjs-dist": "6.5.438",
+    "saxes": "6.0.0",
+    "yauzl": "3.4.0"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=20.16.0"
   }
 }

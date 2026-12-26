@@ -12,6 +12,113 @@ const PNG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const digest = value => createHash('sha256').update(value).digest('hex');
 const isGif = bytes => /^GIF8[79]a$/.test(bytes.subarray(0, 6).toString('ascii'));
 
+// 每条记录只含图像自身的观察，跨聊天复用时由调用方重新标注来源。
+export class ImageDescriptionCache {
+    constructor({ directory, now = Date.now, limit = 512, ttl = 30 * DAY, logger = console }) {
+        Object.assign(this, { directory, now, limit, ttl, logger });
+        this.recent = new Map();
+        this.hits = 0;
+        this.pending = new Map();
+        this.cleanup = Promise.resolve();
+    }
+
+    key(dataUrl) {
+        return digest(Buffer.from(dataUrl.slice(dataUrl.indexOf(',') + 1), 'base64'));
+    }
+
+    previewKey(key) { return digest('gif-static-preview:' + key); }
+
+    file(key) { return path.join(this.directory, `flash-v1-${key}.json`); }
+
+    retain(key, record) {
+        this.recent.delete(key);
+        this.recent.set(key, record);
+        if (this.recent.size > this.limit) this.recent.delete(this.recent.keys().next().value);
+    }
+
+    async get(key) {
+        if (!/^[a-f0-9]{64}$/.test(key || '')) return null;
+        let record = this.recent.get(key);
+        if (!record) {
+            try { record = JSON.parse(await fs.readFile(this.file(key), 'utf8')); }
+            catch { return null; }
+        }
+        if (!Number.isFinite(record?.at) || record.at + this.ttl <= this.now() ||
+            typeof record.description !== 'string' || !record.description.trim() || record.description.length > 2400) {
+            this.recent.delete(key);
+            return null;
+        }
+        this.retain(key, record);
+        return record.description;
+    }
+
+    async describe(key, load, signal) {
+        if (signal?.aborted || !/^[a-f0-9]{64}$/.test(key)) return null;
+        let job = this.pending.get(key);
+        if (!job) {
+            job = { controller: new AbortController(), users: 0 };
+            job.work = this.loadDescription(key, load, job.controller.signal);
+            this.pending.set(key, job);
+        }
+        job.users++;
+        let cancel;
+        try {
+            if (!signal) return await job.work;
+            const cancelled = new Promise(resolve => {
+                cancel = () => resolve(null);
+                signal.addEventListener('abort', cancel, { once: true });
+            });
+            return await Promise.race([job.work, cancelled]);
+        } finally {
+            if (cancel) signal.removeEventListener('abort', cancel);
+            if (--job.users === 0) {
+                this.pending.delete(key);
+                job.controller.abort();
+            }
+        }
+    }
+
+    async loadDescription(key, load, signal) {
+        const cached = await this.get(key);
+        if (cached || signal.aborted) return cached;
+        const description = (await load(signal))?.trim();
+        if (signal.aborted || !description || description.length > 2400) return null;
+        const record = { at: this.now(), description };
+        this.retain(key, record);
+        const temp = this.file(key) + '.' + randomUUID() + '.tmp';
+        try {
+            await fs.mkdir(this.directory, { recursive: true });
+            await fs.writeFile(temp, JSON.stringify(record));
+            await fs.rename(temp, this.file(key));
+            this.cleanup = this.cleanup.then(() => this.prune(key, record.at)).catch(() => {});
+            await this.cleanup;
+        } catch (err) {
+            this.logger.warn?.('[呱瓜] 图片识别缓存写入失败', err.code);
+            await fs.unlink(temp).catch(() => {});
+        }
+        return description;
+    }
+
+    async prune(key, at) {
+        if (!this.diskTimes) {
+            const names = (await fs.readdir(this.directory)).filter(name => /^flash-v1-[a-f0-9]{64}\.json$/.test(name));
+            const entries = await Promise.all(names.map(async name => {
+                const file = path.join(this.directory, name);
+                return [file, (await fs.stat(file)).mtimeMs];
+            }));
+            this.diskTimes = new Map(entries.sort((a, b) => a[1] - b[1]));
+        }
+        const current = this.file(key);
+        this.diskTimes.delete(current);
+        this.diskTimes.set(current, at);
+        for (const [file, time] of this.diskTimes) {
+            if (this.diskTimes.size <= this.limit && time + this.ttl > at) break;
+            await fs.rm(file, { force: true });
+            this.diskTimes.delete(file);
+        }
+    }
+}
+
 export function readGifTimeline(bytes) {
     if (!isGif(bytes) || bytes.length < 14) throw Error('GIF头不完整');
     const width = bytes.readUInt16LE(6), height = bytes.readUInt16LE(8);
@@ -123,9 +230,9 @@ async function contactSheet(raw, selected, plan, cell) {
 }
 
 export class GifContactSheet {
-    constructor({ directory, ffmpeg = process.env.GUAGUA_FFMPEG_PATH || 'ffmpeg', enabled = true, cell = 320, timeoutMs = 8000,
+    constructor({ directory, ffmpeg = process.env.GUAGUA_FFMPEG_PATH || 'ffmpeg', cell = 320, timeoutMs = 8000,
         now = Date.now, logger = console, decoder } = {}) {
-        Object.assign(this, { directory, ffmpeg, enabled, cell, timeoutMs, now, logger });
+        Object.assign(this, { directory, ffmpeg, cell, timeoutMs, now, logger });
         this.decoder = decoder || this.decode.bind(this);
         this.cache = new Map(); this.failures = new Map(); this.inflight = new Map();
         this.children = new Set(); this.waiters = []; this.running = 0; this.active = true;
@@ -142,7 +249,6 @@ export class GifContactSheet {
         if (!current()) return this.fallback(dataUrl);
         const match = /^data:[^,]*;base64,([\s\S]*)$/i.exec(dataUrl || '');
         if (!match || !isGif(Buffer.from(match[1].slice(0, 64), 'base64'))) return { dataUrl, animated: false, fallback: false, note: '' };
-        if (!this.enabled) return { ...this.fallback(dataUrl), note: 'GIF动态识别已关闭，本次仅提供原图，接口可能只展示首帧；不能推测未提供的动画过程。' };
         const bytes = Buffer.from(match[1], 'base64');
         if (!this.active || bytes.length > 8 * 1024 * 1024) return this.fallback(dataUrl);
         const key = digest(Buffer.concat([Buffer.from(`${VERSION}:${this.cell}:`), bytes]));

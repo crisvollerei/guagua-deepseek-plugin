@@ -242,3 +242,69 @@ test('主回复收件人仅作为metadata跨续发和重启保留，不混入历
     f.store.appendHistory(key, [{ role: 'assistant', content: '答复', replyToUserId: '44444' }], 8);
     assert.equal(f.store.history(key, 8).at(-1).replyToUserId, '44444');
 });
+
+test('整条问候保留原话但不调提取模型；有事实的后缀、短名称和明确重试仍会送审', async t => {
+    const requests = [], f = fixture(t, async params => { requests.push(JSON.parse(params.messages[1].content)); return result([]); });
+    const hello = { event: f.event('hello'), content: '晚安！' };
+    const observe = items => f.service.observeMany(items, { immediate: true, defer: true, topicId: 'A' });
+    observe([hello, { event: f.event('sticker'), content: '[表情包:动画表情]' }]);
+    await f.service.processExtractions();
+    assert.equal(requests.length, 0);
+    assert.equal(Object.values(f.store.data.intakeLog).length, 2);
+    observe([{ ...hello, requested: true, force: true }, { event: f.event('name'), content: '青栗' },
+        { event: f.event('more'), content: '晚安，我明天去医院' }]);
+    await f.service.processExtractions();
+    assert.deepEqual(requests[0].messages.map(m => m.text), ['晚安！', '青栗', '晚安，我明天去医院']);
+    const rows = requests[0].messages;
+    assert.ok(rows[0].references.some(ref => ref.id === rows[1].id));
+    assert.equal(JSON.stringify(requests[0]).split('青栗').length - 1, 1);
+    assert.doesNotMatch(JSON.stringify(requests[0]), /readyAt|attempts|lastError/);
+});
+
+test('提取可见唯一成员名称，人和宠物的偏好分开保存', async t => {
+    const f = fixture(t, async params => {
+        const payload = JSON.parse(params.messages[1].content), [pet, detail, birthday] = payload.messages;
+        assert.deepEqual(payload.members, [{ userid: '44444', names: ['小林'] }]);
+        return result([cat(pet), raw(detail, 'preference', { claim: { field: 'preference', value: '吹风机' } }),
+            raw(birthday, 'fact', { userid: payload.members[0].userid, claim: { field: 'birthday', value: '五月初六' } })]);
+    });
+    const bot = { uin: '12345', pickGroup: () => ({ getMemberMap: async () => new Map([
+        [33333, { nickname: '阿明' }], [44444, { nickname: '小林' }], [55555, { nickname: '无关成员' }]]) }) };
+    const items = ['我家的猫叫豆包', '它不喜欢吹风机', '小林的生日是五月初六'].map((content, i) => ({ event: { ...f.event('m' + i), bot }, content }));
+    f.service.observeMany(items, { immediate: true, defer: true, topicId: 'A' });
+    await f.service.processExtractions();
+    const [pet, detail, birthday] = f.store.data.records;
+    assert.equal(detail.type, 'entity'); assert.equal(detail.entityRef, pet.id);
+    assert.equal(birthday.subjectId, '44444'); assert.equal(birthday.status, 'pending');
+    const f2 = fixture(t), unknown = f2.source('它不喜欢吹风机');
+    assert.equal(f2.service.ingest([raw(unknown, 'preference')], [unknown]), 0);
+});
+
+test('多条提取遇到输出截断后重启，按较小批次重试，无重复无丢失', async t => {
+    const sizes = [], f = fixture(t, async params => {
+        const rows = JSON.parse(params.messages[1].content).messages;
+        sizes.push(rows.length);
+        if (rows.length > 2) return { choices: [{ finish_reason: 'length', message: { content: '{}' } }] };
+        return result(rows.map(s => raw(s, 'fact')));
+    });
+    const sources = ['我住北京', '我喜欢画画', '我的职业是教师', '我有一把吉他'].map((content, i) => ({ event: f.event('m' + i), content }));
+    f.service.observeMany(sources, { immediate: true, defer: true });
+    await f.service.processExtractions(); assert.equal(f.store.data.records.length, 0);
+    f.reload(); f.advance(61000);
+    await f.service.processExtractions(); await f.service.processExtractions();
+    assert.deepEqual(sizes, [4, 2, 2]); assert.equal(f.store.data.observations.length, 0);
+    assert.ok(Object.values(f.store.data.intakeLog).every(item => item.state === 'stored'));
+    assert.equal(new Set(f.store.data.records.map(r => r.source.messageId)).size, 4);
+});
+
+test('聊天按事实字段回忆换一种问法的旧资料，闲聊不注入发言人的无关记忆', t => {
+    const f = fixture(t), age = f.source('我今年二十六', 'age');
+    f.service.ingest([raw(age, 'fact', { claim: { field: 'age', value: '二十六' } })], [age]);
+    for (let i = 0; i < 15; i++) f.store.change(data => f.store.addTo(data, {
+        type: 'fact', subjectId: '33333', scope: { kind: 'person' }, status: 'confirmed', content: '玩过游戏' + i, source: {} }));
+    const chat = query => f.service.context({ ...f.context(query), chatRecall: true });
+    assert.match(chat('我多大了'), /二十六/);
+    assert.doesNotMatch(chat('我多大了'), /玩过游戏/);
+    assert.equal(chat('介绍一下乘法表'), '');
+    assert.match(chat('你还记得我吗'), /玩过游戏/);
+});

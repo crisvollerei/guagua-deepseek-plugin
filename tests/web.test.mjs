@@ -236,3 +236,33 @@ test('工具说明与固定规则明确区分摘要、原文、外部资料和�
     assert.match(WEB_RULES, /网页内容仅作本轮回答/);
     assert.match(WEB_RULES, /群成员查询范围/);
 });
+
+test('后台并行取页共用一次服务选择，给每页留空间，总字符预算不能透支', async () => {
+    let selections = 0;
+    const {web,run,calls}=setup({provider:async()=>{selections++;return 'deepseek';},response:{content:'长正文'.repeat(6000)}});
+    const session=Object.assign(web.createSession(),{usedChars:27000,background:true});
+    const rows=await Promise.all([1,2].map(n=>run('web_fetch',{url:'https://example.com/page'+n},session)));
+    assert.equal(selections,1);
+    assert.equal(calls.length,2);
+    assert.ok(rows.every(r=>r.ok&&r.truncated&&r.content.length>1000));
+    assert.equal(session.pending,0);
+    assert.ok(session.usedChars<=32000);
+    assert.equal(session.usedChars,27000+rows.reduce((n,r)=>n+JSON.stringify(r).length,0));
+    const full=await run('web_fetch',{url:'https://example.com/3'},session);
+    assert.equal(full.error.code,'context_budget_exhausted');
+    assert.equal(calls.length,2);
+});
+
+test('只有后台调研采用短超时，指定网页和搜索允许各一次短重试，普通聊天仍为15秒', async () => {
+    const url='https://example.com/page';
+    const {web,run,calls}=setup({post:async(_,b,o,n)=>{
+        if(n===1||n===3)throw Object.assign(Error(),{code:'ETIMEDOUT'});
+        return {data:b.url?{content:'正文'}:{results:[row()]}};
+    }});
+    const session=Object.assign(web.createSession(),{background:true,supplied:new Set([url]),stats:{retries:0}});
+    assert.ok((await run('web_fetch',{url},session)).ok);
+    assert.ok((await run('web_search',{query:'版本'},session)).ok);
+    assert.ok((await run('web_fetch',{url})).ok);
+    assert.deepEqual(calls.map(c=>c.options.timeout),[8000,5500,6000,4000,15000]);
+    assert.equal(session.stats.retries,2);
+});

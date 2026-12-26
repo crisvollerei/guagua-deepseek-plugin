@@ -4,16 +4,19 @@ import path from 'node:path';
 const id = value => value == null ? '' : String(value);
 const keyOf = (botId, groupId) => `${id(botId)}:group:${id(groupId)}`;
 const botIdOf = e => id(e.self_id || e.bot?.uin || e.bot?.self_id || 'default');
+// QQBot-Agent 的 getMemberMap 是见过的发言人缓存，绑定成数字也不代表名单完整。
+const partialRoster = e => Boolean(e.qqbot || e.bot?.adapter?.id === 'QQBot-Agent' || /^qqbot_\d+$/u.test(botIdOf(e)));
 const entriesOf = value => Array.isArray(value) ? value.map(member => [member?.user_id ?? member?.uid ?? member, member]) :
     typeof value?.entries === 'function' ? [...value.entries()] : value && typeof value === 'object' ? Object.entries(value) : null;
 
 export class GroupRoster {
-    constructor({ directory, logger = console, now = Date.now, config = () => ({}), onRevoke = () => {} }) {
+    constructor({ directory, logger = console, now = Date.now, config = () => ({}), onRevoke = () => {}, mappedId = () => undefined }) {
         this.file = path.join(directory, 'group-members.json');
         this.logger = logger;
         this.now = now;
         this.config = config;
         this.onRevoke = onRevoke;
+        this.mappedId = mappedId;
         this.data = { version: 1, groups: {} };
         this.fresh = new Set();
         this.witnesses = new Map();
@@ -59,8 +62,8 @@ export class GroupRoster {
         group.members[uid] = { ...previous, status: 'present', changedAt: now,
             card: String(e.sender?.card || previous?.card || ''), nickname: String(e.sender?.nickname || previous?.nickname || '') };
         group.botPresent = true;
-        this.witnesses.set(`${key}:${uid}`, Math.min(now, sentAt));
-        this.active.set(key, { e, at: now });
+        this.witnesses.set(`${key}:${uid}`, this.witness(e, Math.min(now, sentAt)));
+        if (!partialRoster(e)) this.active.set(key, { e, at: now });
         this.dirty = true;
     }
 
@@ -78,7 +81,7 @@ export class GroupRoster {
         group.members[uid] = { ...previous, status: type === 'increase' ? 'present' : 'left', changedAt: now, eventAt,
             card: String(e.member?.card || e.sender?.card || previous?.card || ''),
             nickname: String(e.member?.nickname || e.nickname || previous?.nickname || '') };
-        if (type === 'increase') this.witnesses.set(`${key}:${uid}`, Math.min(now, eventAt));
+        if (type === 'increase') this.witnesses.set(`${key}:${uid}`, this.witness(e, Math.min(now, eventAt)));
         else this.witnesses.delete(`${key}:${uid}`);
         if (uid === botId) {
             group.botPresent = type === 'increase';
@@ -93,23 +96,40 @@ export class GroupRoster {
                 this.active.delete(key);
             }
         }
-        if (group.botPresent !== false) this.active.set(key, { e, at: now });
+        if (group.botPresent !== false && !partialRoster(e)) this.active.set(key, { e, at: now });
         this.dirty = true;
         this.flush();
         return true;
+    }
+
+    witness(e, at) {
+        return { at, user: e.qqbot?.userId, group: e.qqbot?.groupId };
+    }
+
+    matches(raw, visible) {
+        return !raw || (this.mappedId(raw) || raw) === id(visible);
     }
 
     ids(botId, groupId) {
         const key = keyOf(botId, groupId), group = this.data.groups[key];
         if (!group || group.botPresent === false) return [];
         const complete = this.fresh.has(key) && this.now() - group.checkedAt < this.ttl();
-        return Object.entries(group.members).filter(([uid, member]) => member.status === 'present' &&
-            (complete || this.now() - (this.witnesses.get(`${key}:${uid}`) ?? -Infinity) < this.ttl())).map(([uid]) => uid);
+        const cutoff = this.now() - this.ttl();
+        return Object.entries(group.members).filter(([uid, member]) => {
+            if (member.status !== 'present') return false;
+            if (complete) return true;
+            const witnessKey = `${key}:${uid}`, seen = this.witnesses.get(witnessKey);
+            if (!seen) return false;
+            if (seen.at > cutoff && this.matches(seen.user, uid) && this.matches(seen.group, groupId)) return true;
+            // 解绑或改绑后，旧账号的发言也不能继续给其他成员的查询授权。
+            this.witnesses.delete(witnessKey);
+            return false;
+        }).map(([uid]) => uid);
     }
 
     context(e, userIds = []) {
         const botId = botIdOf(e), groupId = id(e.group_id), token = Object.freeze({});
-        this.tokens.set(token, { botId, groupId });
+        this.tokens.set(token, { botId, groupId, rawGroup: e.qqbot?.groupId });
         return { botId, groupId, sessionId: `${botId}:${groupId ? `group:${groupId}` : `private:${id(e.user_id)}`}`,
             userIds: [...new Set(userIds.map(id).filter(Boolean))], groupAccess: token,
             memberNames: this.names(botId, groupId) };
@@ -117,13 +137,14 @@ export class GroupRoster {
 
     authorizedIds(groupId, context = {}) {
         const access = this.tokens.get(context.groupAccess);
-        if (!access || access.groupId !== id(groupId) || access.botId !== id(context.botId) || id(context.groupId) !== id(groupId)) return [];
+        if (!access || access.groupId !== id(groupId) || access.botId !== id(context.botId) || id(context.groupId) !== id(groupId) ||
+            !this.matches(access.rawGroup, groupId)) return [];
         return this.ids(access.botId, access.groupId);
     }
 
     authorizedGroup(groupId, context = {}) {
         const access = this.tokens.get(context.groupAccess);
-        return Boolean(!this.closed && access && access.groupId === id(groupId) && access.botId === id(context.botId) &&
+        return Boolean(!this.closed && access && access.groupId === id(groupId) && this.matches(access.rawGroup, groupId) && access.botId === id(context.botId) &&
             id(context.groupId) === id(groupId) && this.data.groups[keyOf(access.botId, access.groupId)]?.botPresent === true);
     }
 
@@ -134,7 +155,7 @@ export class GroupRoster {
     }
 
     async ensure(e) {
-        if (this.closed) return;
+        if (this.closed || partialRoster(e)) return;
         const botId = botIdOf(e), groupId = id(e.group_id);
         if (!groupId) return;
         const key = keyOf(botId, groupId), group = this.group(botId, groupId), now = this.now();
@@ -205,7 +226,7 @@ export class GroupRoster {
         if (this.closed || !this.dirty || this.blocked || !fs.existsSync(path.dirname(this.file))) return;
         try {
             const temp = `${this.file}.${process.pid}.tmp`;
-            fs.writeFileSync(temp, JSON.stringify(this.data, null, 2), 'utf8');
+            fs.writeFileSync(temp, JSON.stringify(this.data), 'utf8');
             if (fs.existsSync(this.file)) fs.copyFileSync(this.file, `${this.file}.bak`);
             fs.renameSync(temp, this.file);
             this.dirty = false;

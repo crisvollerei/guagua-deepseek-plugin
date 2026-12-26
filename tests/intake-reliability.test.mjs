@@ -125,7 +125,8 @@ test('判断期间补充导致重跑，已整理的记忆请求仍能取得自�
     } });
     await h.instance.chat(h.event('#呱瓜 先聊')); await drain(h);
     await h.instance.accept(h.event('记住，' + fact));
-    const pending = clock.advance(8000); await began.promise;
+    await h.instance.accept(h.event('顺便聊两句')); // 混合批次仍需模型选出要答的请求。
+    const pending = clock.advance(4000); await began.promise;
     await h.instance.accept(h.event('还有点事，稍后再聊'));
     finish.resolve(); await pending;
     await clock.advance(8000); await drain(h);
@@ -353,4 +354,62 @@ test('明确点出当前群成员的宠物可以关联，不能把第三方代�
     assert.equal(count, 1);
     assert.equal(h.api.memory.store.data.records.at(-1).subjectId, '44444');
     assert.equal(h.api.memory.store.data.records.at(-1).source.speakerId, '33333');
+});
+
+test('同一人明确要求记住事实时直接核实回执，跳过判断和聊天生成', async t => {
+    const clock = new FakeClock(), h = quotedHarness(t, { listeningClock: clock, extraction: extractPet });
+    await h.instance.chat(h.event('#呱瓜 聊聊')); await drain(h);
+    await h.instance.accept(h.event('记住，' + fact));
+    await clock.advance(2499); assert.equal(h.sent.length, 1);
+    await clock.advance(1);
+    assert.equal(h.calls.length, 1); assert.equal(h.judgments.length, 0);
+    assert.match(JSON.stringify(h.sent.at(-1).payload), /已收录 1 条.*待主人确认/);
+});
+
+test('同批本人紧接“记住这条”能拿到上一句的回执，其他参与者的前句不能被认领', async t => {
+    for (const sameSpeaker of [true, false]) {
+        const clock = new FakeClock(), h = quotedHarness(t, { listeningClock: clock, extraction: extractPet, judgment: params => {
+            const last = payload(params).messages.at(-1);
+            return message({ action: 'reply', message_ids: [last.id], target_id: last.speaker_id });
+        } });
+        await h.instance.chat(h.event('#呱瓜 聊聊宠物'));
+        if (!sameSpeaker) await h.receive(h.follow('一起聊聊', undefined, { user_id: 44444 }));
+        await drain(h);
+        await h.instance.accept(h.event(fact));
+        await h.instance.accept(h.event('帮我记住这条', { user_id: sameSpeaker ? 33333 : 44444 }));
+        await clock.advance(4000); await drain(h);
+        assert.equal(h.api.memory.store.data.records[0].subjectId, '33333');
+        if (sameSpeaker) assert.match(JSON.stringify(h.sent.at(-1).payload), /已收录 1 条/);
+        else assert.doesNotMatch(JSON.stringify(h.sent.at(-1).payload), /已收录 1 条/);
+    }
+});
+
+test('普通窗口到期后有效引用延续相同记忆话题，分句可按原作者共同收录', async t => {
+    const clock = new FakeClock(), h = quotedHarness(t, { listeningClock: clock, extraction: params => {
+        const src = payload(params).messages.find(item => item.text === '它叫豆包');
+        if (!src) return message({ memories: [] });
+        const before = src.references.find(item => item.text === '我养了一只猫');
+        assert.ok(before);
+        return message({ memories: [{ ...pet(src), evidence_parts: [before, src].map(item => ({ source_id: item.id, text: item.text })) }] });
+    } });
+    h.api.quoteContinuations.now = clock.now;
+    await h.instance.chat(h.event('#呱瓜 我养了一只猫', { time: clock.now() / 1000 })); await drain(h);
+    await clock.advance(61000); assert.equal(h.api.conversationListening.sessions.size, 0);
+    await h.receive(h.follow('它叫豆包', undefined, { time: clock.now() / 1000 })); await drain(h);
+    assert.equal(h.api.memory.store.data.records[0].entity.name, '豆包');
+    assert.equal(h.api.memory.store.data.records[0].source.fragments.length, 2);
+    assert.equal(new Set(entries(h).map(entry => entry.topicId)).size, 1);
+    await h.instance.chat(h.event('#呱瓜 新的话题'));
+    assert.equal(new Set(entries(h).map(entry => entry.topicId)).size, 2);
+});
+
+test('同一人连发两条明确记忆请求仅给逐条真实回执，一条成功不能掩盖另一条空结果', async t => {
+    const clock = new FakeClock(), h = quotedHarness(t, { listeningClock: clock, extraction: extractPet });
+    await h.instance.chat(h.event('#呱瓜 聊聊'));
+    await h.instance.accept(h.event('记住，' + fact));
+    await h.instance.accept(h.event('记住，我家的狗叫元宝'));
+    await clock.advance(4000);
+    assert.equal(h.judgments.length, 0); assert.equal(h.calls.length, 1);
+    const receipt = JSON.stringify(h.sent.at(-1).payload);
+    assert.match(receipt, /第1条：已收录 1 条/); assert.match(receipt, /第2条：原话已保留.*没有新增可用记忆/);
 });
